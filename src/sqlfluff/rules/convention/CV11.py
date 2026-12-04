@@ -305,6 +305,32 @@ class Rule_CV11(BaseRule):
             ]
         )
 
+        # Preserve subscript / field-access precedence when rewriting
+        # ``CAST(x AS T)[1]`` -> ``(x::T)[1]``; otherwise ``x::T[1]`` parses
+        # as a cast to array type ``T[1]``.
+        next_code_seg = None
+        if context.parent_stack:
+            siblings = context.parent_stack[-1].segments
+            for idx, seg in enumerate(siblings):
+                if seg is context.segment:
+                    for sib in siblings[idx + 1 :]:
+                        if not sib.is_meta and not sib.is_type("whitespace", "newline"):
+                            next_code_seg = sib
+                            break
+                    break
+        if next_code_seg is not None and next_code_seg.is_type(
+            "array_accessor", "semi_structured_expression"
+        ):
+            start = SymbolSegment("(", type="start_bracket")
+            end = SymbolSegment(")", type="end_bracket")
+            edits = [
+                BracketedSegment(
+                    segments=(start, *edits, end),
+                    start_bracket=(start,),
+                    end_bracket=(end,),
+                )
+            ]
+
         fixes = [
             LintFix.replace(
                 context.segment,

@@ -818,3 +818,34 @@ test_fail_chained_shorthand_with_inline_comment_to_cast:
     rules:
       convention.casting_style:
         preferred_type_casting_style: cast
+
+test_fail_duckdb_subscripted_cast_to_shorthand:
+  fail_str: SELECT CAST(y AS TEXT)[1] FROM a;
+  fix_str: SELECT (y::TEXT)[1] FROM a;
+  configs:
+    core:
+      dialect: duckdb
+    rules:
+      convention.casting_style:
+        preferred_type_casting_style: shorthand
+
+test_fail_already_parenthesized_subscripted_cast_to_shorthand:
+  fail_str: SELECT (CAST(y AS TEXT))[1] FROM a;
+  fix_str: SELECT (y::TEXT)[1] FROM a;
+  configs:
+    core:
+      dialect: duckdb
+    rules:
+      convention.casting_style:
+        preferred_type_casting_style: shorthand
+
+test_fail_postgres_subscripted_cast_consistent_shorthand:
+  fail_str: SELECT x::int, CAST(y AS int[])[1] FROM a;
+  fix_str: SELECT x::int, (y::int[])[1] FROM a;
+  configs:
+    core:
+      dialect: postgres
+    rules:
+      convention.casting_style:
+        preferred_type_casting_style: consistent
+
