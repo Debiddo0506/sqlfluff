@@ -2162,12 +2162,13 @@ def _source_char_len(elements: ReflowSequenceType) -> int:
                 # If it's not got a raw and no length, it's
                 # irrelevant. Ignore it. It's probably a meta.
                 continue
-            # Otherwise if we're literal, use the raw length
-            # because it might be an edit.
-            elif seg.pos_marker.is_literal():
+            # Otherwise if we're literal (and not an unrendered template
+            # placeholder whose raw is empty), use the raw length because it
+            # might be an edit.
+            elif seg.pos_marker.is_literal() and not seg.is_type("placeholder"):
                 char_len += len(seg.raw)
                 last_source_slice = source_slice
-            # Otherwise assume it's templated code.
+            # Otherwise assume it's templated code or unrendered source.
             else:
                 char_len += slice_length(source_slice)
                 last_source_slice = source_slice
@@ -2663,20 +2664,38 @@ def _is_templated_safe_break(elements: ReflowSequenceType, e_idx: int) -> bool:
     """
     # Check the segment before the break point.
     before_literal = True
+    before_placeholder = False
     if e_idx > 0 and elements[e_idx - 1].segments:
         seg_before = elements[e_idx - 1].segments[-1]
+        before_placeholder = seg_before.is_type("placeholder")
         if seg_before.pos_marker and not seg_before.pos_marker.is_literal():
             before_literal = False
 
     # Check the segment after the break point.
     after_literal = True
+    after_placeholder = False
     if e_idx + 1 < len(elements) and elements[e_idx + 1].segments:
         seg_after = elements[e_idx + 1].segments[0]
+        after_placeholder = seg_after.is_type("placeholder")
         if seg_after.pos_marker and not seg_after.pos_marker.is_literal():
             after_literal = False
 
-    # Unsafe only if BOTH sides are non-literal (within template expansion).
+    # Unsafe if BOTH sides are non-literal (within template expansion) or if
+    # BOTH sides are template placeholders (e.g. inside an unrendered macro body).
+    if before_placeholder and after_placeholder:
+        return False
     return before_literal or after_literal
+
+
+def _template_newline_segments(elem: ReflowBlock | ReflowPoint) -> list[BaseSegment]:
+    """Return placeholder segments in `elem` whose source contains a newline."""
+    return [
+        seg
+        for seg in elem.segments
+        if seg.is_type("placeholder")
+        and seg.pos_marker is not None
+        and "\n" in seg.pos_marker.source_str()
+    ]
 
 
 def lint_line_length(
@@ -2707,10 +2726,13 @@ def lint_line_length(
     results: list[LintResult] = []
 
     last_indent_idx: Optional[int] = None
+    carry_indent: str = ""
+    carry_len: int = 0
     for i, elem in enumerate(elem_buffer):
         # Are there newlines in the element?
         # If not, add it to the buffer and wait to evaluate the line.
         # If yes, it's time to evaluate the line.
+        template_nl_segs = _template_newline_segments(elem)
 
         if isinstance(elem, ReflowPoint) and (
             # Is it the end of the file?
@@ -2726,6 +2748,69 @@ def lint_line_length(
         ):
             # In either case we want to process this, so carry on.
             pass
+        elif template_nl_segs:
+            # An unrendered placeholder (e.g. a macro body, skipped if/else branch,
+            # empty loop, or whitespace trimmed by `{%-` / `-%}`) spans newlines in
+            # the source file. Finish the line before the first newline, report any
+            # interior lines that exceed the limit, and carry the trailing source
+            # prefix after the last newline onto the next line.
+            if line_buffer:
+                if last_indent_idx is not None:
+                    before_indent = _deduce_line_current_indent(
+                        elem_buffer, last_indent_idx
+                    )
+                    before_carry = 0
+                else:
+                    before_indent = carry_indent
+                    before_carry = carry_len
+                first_nl_seg = template_nl_segs[0]
+                assert first_nl_seg.pos_marker
+                before_len = (
+                    len(before_indent)
+                    + before_carry
+                    + _source_char_len(line_buffer)
+                    + first_nl_seg.pos_marker.source_str().index("\n")
+                )
+                assert line_buffer[0].segments
+                first_line_seg = line_buffer[0].segments[0]
+                if before_len > line_length_limit:
+                    results.append(
+                        LintResult(
+                            first_line_seg,
+                            fixes=[],
+                            description=(
+                                f"Line is too long ({before_len} > {line_length_limit})."
+                            ),
+                            source="reflow.long_line",
+                        )
+                    )
+            line_buffer = []
+            last_indent_idx = None
+            carry_indent = ""
+            carry_len = 0
+            for nl_seg in template_nl_segs:
+                assert nl_seg.pos_marker
+                parts = nl_seg.pos_marker.source_str().split("\n")
+                for mid_line in parts[1:-1]:
+                    if len(mid_line) > line_length_limit:
+                        results.append(
+                            LintResult(
+                                nl_seg,
+                                fixes=[],
+                                description=(
+                                    f"Line is too long ({len(mid_line)} > {line_length_limit})."
+                                ),
+                                source="reflow.long_line",
+                            )
+                        )
+                tail = parts[-1]
+                if tail.isspace():
+                    carry_indent = tail
+                    carry_len = 0
+                else:
+                    carry_indent = ""
+                    carry_len = len(tail)
+            continue
         else:
             # Otherwise build up the buffer and loop around again.
             line_buffer.append(elem)
@@ -2733,6 +2818,9 @@ def lint_line_length(
 
         # If we don't have a buffer yet, also carry on. Nothing to lint.
         if not line_buffer:
+            last_indent_idx = i
+            carry_indent = ""
+            carry_len = 0
             continue
 
         # Evaluate a line
@@ -2740,13 +2828,15 @@ def lint_line_length(
         # Get the current indent.
         if last_indent_idx is not None:
             current_indent = _deduce_line_current_indent(elem_buffer, last_indent_idx)
+            line_carry_len = 0
         else:
-            current_indent = ""
+            current_indent = carry_indent
+            line_carry_len = carry_len
 
         # Get the length of all the elements on the line (other than the indent).
         # NOTE: This is the length in the _source_, because that's the line
         # length that the reader is actually looking at.
-        char_len = _source_char_len(line_buffer)
+        char_len = line_carry_len + _source_char_len(line_buffer)
 
         # Is the line over the limit length?
         line_len = len(current_indent) + char_len
@@ -2942,5 +3032,7 @@ def lint_line_length(
         # the buffers ready for the next line.
         line_buffer = []
         last_indent_idx = i
+        carry_indent = ""
+        carry_len = 0
 
     return elem_buffer, results

@@ -1206,3 +1206,46 @@ test_fail_no_fix_list_wrapping_fill_jinja:
       max_line_length: 45
     indentation:
       list_wrapping: fill
+
+test_fail_jinja_unrendered_if_else_branch:
+  # Skipped else branch contributes to the source line length (#8603).
+  fail_str: |
+    SELECT a FROM t
+    {% if flag %}WHERE b_column_with_a_long_name = 1{% else %}WHERE c_column_with_a_long_name = 2{% endif %}
+  fix_str: |
+    SELECT a FROM t
+    {% if flag %}
+        WHERE b_column_with_a_long_name = 1
+    {% else %}
+        WHERE c_column_with_a_long_name = 2
+    {% endif %}
+  configs:
+    templater:
+      jinja:
+        context:
+          flag: true
+
+test_fail_no_fix_jinja_unrendered_macro_multiline:
+  # Lines inside an unrendered macro body exceeding max_line_length are flagged (#8603).
+  fail_str: |
+    {% macro m() %}
+    SELECT column_one_with_a_very_long_name_that_exceeds_eighty_characters_easily_yes
+    {% endmacro %}
+    SELECT 1
+
+test_fail_no_fix_jinja_unrendered_for_empty:
+  # Body of a for loop with zero iterations counts toward source line length (#8603).
+  fail_str: |
+    {% for x in [] %}SELECT very_long_column_name_1, very_long_column_name_2{% endfor %}
+    SELECT 1
+
+test_fail_jinja_whitespace_control_trim:
+  # Leading spaces trimmed by `{%-` are included in the line length (#8603).
+  fail_str: |
+    SELECT
+        {%- if true %} a_column_with_a_very_long_name_for_testing_line_length_here {% endif %}
+  fix_str: |
+    SELECT
+        {%- if true %} a_column_with_a_very_long_name_for_testing_line_length_here
+        {% endif %}
+

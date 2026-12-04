@@ -115,3 +115,39 @@ def test__rules__std_LT05_LT09_list_wrapping_fill(exclude_rules, expected):
     assert result == expected
     # A second fix changes nothing.
     assert sqlfluff.fix(result, config=FluffConfig(configs=configs)) == expected
+
+
+@pytest.mark.parametrize(
+    "sql,expected_desc",
+    [
+        (
+            "{% macro m() %}SELECT column_name_1, column_name_2{% endmacro %} "
+            "SELECT very_long_column_name_here\n",
+            "Line is too long (98 > 80).",
+        ),
+        (
+            "SELECT a FROM t\n"
+            "{% if flag %}WHERE b_column_with_a_long_name = 1"
+            "{% else %}WHERE c_column_with_a_long_name = 2{% endif %}\n",
+            "Line is too long (104 > 80).",
+        ),
+        (
+            "{% for x in [] %}SELECT very_long_column_name_1, "
+            "very_long_column_name_2{% endfor %}\nSELECT 1\n",
+            "Line is too long (84 > 80).",
+        ),
+        (
+            "SELECT\n"
+            " {%- if true %} a_column_with_a_very_long_name_for_testing_"
+            "line_length_plus_padding {%- endif %}\n",
+            "Line is too long (96 > 80).",
+        ),
+    ],
+)
+def test__rules__std_LT05_unrendered_jinja_source_lengths(sql, expected_desc):
+    """Verify LT05 counts full source length across unrendered Jinja (#8603)."""
+    config = FluffConfig(
+        overrides={"dialect": "ansi", "rules": "LT05", "templater": "jinja"}
+    )
+    result = sqlfluff.lint(sql, config=config)
+    assert [r["description"] for r in result] == [expected_desc]
